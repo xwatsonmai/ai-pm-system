@@ -102,6 +102,10 @@ type Store interface {
 	PutWebSession(context.Context, domain.WebSession) error
 	GetWebSession(context.Context, string) (domain.WebSession, error)
 	DeleteWebSession(context.Context, string) error
+	ListWebSessions(context.Context) ([]domain.WebSession, error)
+	// CompareAndSwapWebSession updates an existing, unexpired session only if
+	// its entire previous value still matches. It never recreates a logged-out session.
+	CompareAndSwapWebSession(context.Context, domain.WebSession, domain.WebSession) error
 	// CreateAccount saves a built-in account and its user record; a taken
 	// username is ErrConflict. With firstAdmin it succeeds only while no account
 	// exists and grants platform administration in the same transaction.

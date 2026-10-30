@@ -79,6 +79,8 @@ provider 返回 `auth.Login`：
 
 - `Redirect`：跳转式登录，实现 `AccountLabel`、`Begin`、`Complete`。核心负责校验 `return_to`、强制跳转到 `public_url` 所在的主机，以及签发会话。`Complete` 返回 `auth.Failure` 错误码时，页面会显示对应提示。
 - `Directory`：可选的成员目录，实现 `DirectoryLabel`、`Syncable`、`SyncDirectory`。不提供时，加成员从平台已有用户中选择。
+- `Sessions`：可选的外部会话生命周期扩展，实现 `RenewSession` 和 `RevokeSession`；核心在响应开始前续期 Cookie；长连接中的后续身份读取仍会检查会话是否已退出。`Identity.ProviderState` / `WebSession.ProviderState` 仅存放扩展加密后的不透明状态；临时上游故障返回 `auth.ErrSessionUnavailable`，HTTP 层返回 503，避免误判为退出。扩展可用 `ListWebSessions` 做后台维护，并用 `CompareAndSwapWebSession` 竞争刷新租约和保存轮换结果，防止并发重复刷新或退出后被迟到响应恢复。内置账号和未提供该扩展的登录方式行为不变。
+- `Close`：可选的清理回调；主进程在关闭数据库前等待扩展完成已开始的后台工作和凭据落库。容器停机宽限为 30 秒。
 - `Fingerprint`：身份来源的标识（例如 issuer 与 client_id），与 `public_url` 一起决定会话命名空间，任一变化后旧会话全部失效。provider 名称不参与计算，因此给旧配置补上 `"provider"` 不会让用户退出登录。
 
 provider 用 `f.Decode(&cfg)` 严格解析自己的配置，`cfg` 应嵌入 `auth.Settings`。

@@ -119,7 +119,21 @@ type Login struct {
 	// Fingerprint identifies the identity source, such as issuer and client ID.
 	// Changing it invalidates sessions issued under the previous one.
 	Fingerprint string
+	// Sessions optionally renews and revokes provider-backed web sessions.
+	Sessions SessionLifecycle
+	// Close drains provider maintenance before the backing store is closed.
+	Close func()
 }
+
+// SessionLifecycle keeps provider credentials on the server. RenewSession must
+// serialize upstream refreshes and persist changes without resurrecting a logout.
+// Temporary upstream failures return ErrSessionUnavailable, not ErrForbidden.
+type SessionLifecycle interface {
+	RenewSession(context.Context, domain.WebSession) (domain.WebSession, error)
+	RevokeSession(context.Context, domain.WebSession)
+}
+
+var ErrSessionUnavailable = errors.New("登录服务暂不可用，请稍后重试")
 
 // Redirect signs people in through an external identity service.
 type Redirect interface {
@@ -146,6 +160,7 @@ type Identity struct {
 	ExpiresAt          time.Time
 	ReturnTo           string
 	MustChangePassword bool
+	ProviderState      []byte // opaque encrypted provider state; never returned to the browser
 	credential         string // password hash a built-in account was verified with
 }
 
@@ -198,6 +213,13 @@ func Open(ctx context.Context, f *File, store storage.Store) (*Manager, error) {
 	return &Manager{Login: login, settings: f.Settings, store: store, namespace: namespace, SessionCookie: "ai_pm_session_" + namespace[:10]}, nil
 }
 
+// Close waits for provider-owned work, including in-flight credential rotation.
+func (m *Manager) Close() {
+	if m.Login.Close != nil {
+		m.Login.Close()
+	}
+}
+
 func (m *Manager) PublicURL() string  { return m.settings.PublicURL }
 func (m *Manager) PublicHost() string { u, _ := url.Parse(m.settings.PublicURL); return u.Host }
 
@@ -222,7 +244,7 @@ func (m *Manager) Issue(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		return Failure("session_unavailable")
 	}
 	raw := random()
-	session := domain.WebSession{Hash: digest(raw), Namespace: m.namespace, User: id.User, ExpiresAt: id.ExpiresAt.UnixMilli(), MustChangePassword: id.MustChangePassword}
+	session := domain.WebSession{Hash: digest(raw), Namespace: m.namespace, User: id.User, ExpiresAt: id.ExpiresAt.UnixMilli(), MustChangePassword: id.MustChangePassword, ProviderState: id.ProviderState}
 	if err := m.store.PutUser(ctx, id.User); err != nil {
 		return err
 	}
@@ -239,7 +261,10 @@ func (m *Manager) Issue(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		}
 	}
 	if old, e := r.Cookie(m.SessionCookie); e == nil {
-		_ = m.store.DeleteWebSession(ctx, digest(old.Value))
+		oldSession, e := m.store.GetWebSession(ctx, digest(old.Value))
+		if err := m.store.DeleteWebSession(ctx, digest(old.Value)); err == nil && e == nil && m.Sessions != nil {
+			m.Sessions.RevokeSession(ctx, oldSession)
+		}
 	}
 	m.cookie(w, raw, time.Until(id.ExpiresAt))
 	return nil
@@ -271,6 +296,39 @@ func (m *Manager) IssueFor(ctx context.Context, w http.ResponseWriter, r *http.R
 	return domain.ErrNotFound
 }
 
+// ManageSessions renews the cookie before response headers are sent. Cross-origin
+// protection must run first, since renewal can consume upstream credentials.
+// Session reads are never cached: long-lived streams must observe later logout.
+func (m *Manager) ManageSessions(next http.Handler) http.Handler {
+	if m.Sessions == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/login", "/auth/callback", "/api/auth/logout", "/api/health", "/mcp", "/oauth/register", "/oauth/token", "/oauth/revoke":
+			next.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/.well-known/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		session, err := m.Session(r)
+		if err == nil {
+			c, _ := r.Cookie(m.SessionCookie)
+			m.cookie(w, c.Value, time.Until(time.UnixMilli(session.ExpiresAt)))
+		} else if !errors.Is(err, domain.ErrForbidden) && !errors.Is(err, domain.ErrNotFound) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": ErrSessionUnavailable.Error(), "code": "session_unavailable"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Session returns the browser's current session, including one that may only
 // be used to change its password.
 func (m *Manager) Session(r *http.Request) (domain.WebSession, error) {
@@ -284,6 +342,9 @@ func (m *Manager) Session(r *http.Request) (domain.WebSession, error) {
 	}
 	if session.Namespace != m.namespace || session.ExpiresAt <= domain.Now() {
 		return domain.WebSession{}, domain.ErrForbidden
+	}
+	if m.Sessions != nil && len(session.ProviderState) != 0 {
+		return m.Sessions.RenewSession(r.Context(), session)
 	}
 	return session, nil
 }
@@ -302,8 +363,12 @@ func (m *Manager) User(r *http.Request) (domain.User, error) {
 
 func (m *Manager) Logout(w http.ResponseWriter, r *http.Request) error {
 	if cookie, err := r.Cookie(m.SessionCookie); err == nil {
+		session, readErr := m.store.GetWebSession(r.Context(), digest(cookie.Value))
 		if err = m.store.DeleteWebSession(r.Context(), digest(cookie.Value)); err != nil {
 			return errors.New("退出失败，请稍后重试")
+		}
+		if readErr == nil && m.Sessions != nil {
+			m.Sessions.RevokeSession(r.Context(), session)
 		}
 	}
 	m.cookie(w, "", -time.Hour)

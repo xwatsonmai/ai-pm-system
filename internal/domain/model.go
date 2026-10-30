@@ -318,6 +318,8 @@ type WebSession struct {
 	ExpiresAt int64
 	// MustChangePassword limits the session to choosing a new password.
 	MustChangePassword bool
+	// ProviderState is opaque encrypted state owned by an external login provider.
+	ProviderState []byte `json:",omitempty"`
 }
 
 // Account is a built-in sign-in account. The password hash never leaves storage.

@@ -85,6 +85,7 @@ func main() {
 		if e != nil {
 			log.Fatal(e)
 		}
+		defer api.Auth.Close()
 		hub.PublicURL = api.Auth.PublicURL()
 		log.Printf("登录已启用 · 访问地址: %s", api.Auth.PublicURL())
 		if api.Auth.Accounts != nil && api.Auth.Accounts.SetupToken() != "" {

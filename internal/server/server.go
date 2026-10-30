@@ -355,7 +355,11 @@ func (s *Server) Handler() http.Handler {
 	for _, path := range []string{"/oauth/register", "/oauth/token", "/oauth/revoke", "/mcp", "/integrations/{name}/callback"} {
 		protection.AddInsecureBypassPattern(path)
 	}
-	protected := protection.Handler(s.requireLogin(mux))
+	var signedIn http.Handler = s.requireLogin(mux)
+	if s.Auth != nil {
+		signedIn = s.Auth.ManageSessions(signedIn)
+	}
+	protected := protection.Handler(signedIn)
 	base := s.appPath("")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A proxy forwards the mounted path whole; routes below never see the
