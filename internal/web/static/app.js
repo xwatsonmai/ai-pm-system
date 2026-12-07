@@ -13,7 +13,7 @@ import { patchHTML, mergeRunRefresh } from "./dom-update.mjs";
 import { requirementFormHTML, mountRequirementEditor } from "./requirement-editor.mjs";
 import { requirementReviewHTML, mountRequirementReview } from "./requirement-review.mjs";
 import { reviewAttention, taskActive, taskTerminated, taskFinished } from "./requirement-review-state.mjs";
-import { requirementIntakeCards, mergeIntakes } from "./requirement-intake.mjs";
+import { intakeCapabilities, requirementIntakeCards, mergeIntakes } from "./requirement-intake.mjs";
 import { iterationContextHTML, iterationHistoryHTML, iterationRowsHTML } from './requirement-iterations.mjs';
 import {mountProjectTimeline} from './project-timeline.mjs';
 import {projectVersionsPage,mountProjectVersions,versionName,versionOptions} from './project-versions.mjs';
@@ -1737,7 +1737,7 @@ document.addEventListener("click", async (event) => {
       const item = state.intakes.find(v => v.id === intakeID);
       if (!item) return;
       const actionName = a === "create-intake" ? "create" : "dismiss";
-      if(actionName==='create'&&!canAction((item.kind==='bug'?'bug':'requirement')+'.create'))return;
+      if(actionName==='create'&&!intakeCapabilities(item,state.project_access).canCreate)return;
       let problem = "";
       busyIntakes.add(intakeID); updateChat();
       try {
@@ -1747,11 +1747,11 @@ document.addEventListener("click", async (event) => {
         state.intakes = state.intakes.map(v => v.id === next.id ? next : v);
         updateChat();
         if (next.status === "created") {
-          if (next.kind === "bug") {
+          if (next.kind === "bug" && !next.iteration) {
             toast("Bug 已保存，进入待认领，开发领取后即可修复");
             return;
           }
-          toast("需求已保存，Agent 将在后台评审，有结论后会标记待确认");
+          toast(next.iteration ? "迭代需求已关联原需求并保存到当前版本，Agent 将在后台评审" : "需求已保存，Agent 将在后台评审，有结论后会标记待确认");
         }
       } catch (e) {
         problem = `${e.message}。整理内容已保留，可以重试；已保存的需求不会重复创建。`;

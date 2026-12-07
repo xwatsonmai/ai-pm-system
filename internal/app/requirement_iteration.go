@@ -14,6 +14,42 @@ type RequirementIterationInput struct {
 	SourceVersion int `json:"source_version"`
 }
 
+type RequirementIterationSourceInput struct {
+	TaskID        string `json:"task_id"`
+	SourceVersion int    `json:"source_version"`
+}
+
+func validateRequirementIterationSource(source domain.Task, project string, version int) error {
+	if source.ProjectID != project {
+		return domain.ErrForbidden
+	}
+	if source.Status != "done" {
+		return errors.New("只有已验收的需求才能追加迭代；开发完成、待验收或已关闭均不算完成")
+	}
+	if version <= 0 || source.Version != version {
+		return fmt.Errorf("%w: 原需求已变化，请核对最新内容并重新整理；已输入的内容仍保留", domain.ErrConflict)
+	}
+	return nil
+}
+
+func requirementIterationSnapshot(source domain.Task) *domain.RequirementIteration {
+	lineage := &domain.RequirementIteration{ParentTaskID: source.ID, RootTaskID: source.ID}
+	if source.Iteration != nil {
+		lineage.RootTaskID = source.Iteration.RootTaskID
+		baseline := source.Iteration.Source
+		if source.Iteration.Baseline != nil {
+			baseline = *source.Iteration.Baseline
+		}
+		baseline.Iteration = nil
+		baseline.ClaimHash = ""
+		lineage.Baseline = &baseline
+	}
+	source.Iteration = nil
+	source.ClaimHash = ""
+	lineage.Source = source
+	return lineage
+}
+
 type RequirementIterationHistory struct {
 	Root       RequirementSummary   `json:"root"`
 	Items      []RequirementSummary `json:"items"`
@@ -103,11 +139,8 @@ func (s *Service) createRequirementIteration(c context.Context, a domain.Actor, 
 	if old, ok, e := s.prior(c, key, fp); ok || e != nil {
 		return old, e
 	}
-	if source.Status != "done" {
-		return out, errors.New("只有已验收的需求才能追加迭代；开发完成、待验收或已关闭均不算完成")
-	}
-	if in.SourceVersion <= 0 || source.Version != in.SourceVersion {
-		return out, fmt.Errorf("%w: 原需求已变化，请核对最新内容；迭代草稿仍可保留", domain.ErrConflict)
+	if e = validateRequirementIterationSource(source, source.ProjectID, in.SourceVersion); e != nil {
+		return out, e
 	}
 	if e = validateInput(&in.TaskInput); e != nil {
 		return out, e
@@ -116,20 +149,7 @@ func (s *Service) createRequirementIteration(c context.Context, a domain.Actor, 
 	if e != nil {
 		return out, e
 	}
-	lineage := &domain.RequirementIteration{ParentTaskID: source.ID, RootTaskID: source.ID}
-	if source.Iteration != nil {
-		lineage.RootTaskID = source.Iteration.RootTaskID
-		baseline := source.Iteration.Source
-		if source.Iteration.Baseline != nil {
-			baseline = *source.Iteration.Baseline
-		}
-		baseline.Iteration = nil
-		baseline.ClaimHash = ""
-		lineage.Baseline = &baseline
-	}
-	source.Iteration = nil
-	source.ClaimHash = ""
-	lineage.Source = source
+	lineage := requirementIterationSnapshot(source)
 	task := domain.Task{ID: domain.ID("tsk_"), ProjectID: source.ProjectID, Title: in.Title, Kind: in.Kind, Description: in.Description, Acceptance: in.Acceptance, Attachments: files, Priority: in.Priority, Reviewer: in.Reviewer, Status: "clarify", Revision: 1, Version: 1, CreatedAt: domain.Now(), Iteration: lineage}
 	task.UpdatedAt = task.CreatedAt
 	creator := reviewActor(a, auth)

@@ -17,3 +17,10 @@ test('personal suggestions use kind-specific actions without granting task-page 
  assert.deepEqual(intakeCapabilities({kind:'bug'},{...access,actions:[]}),{canCreate:false,canRead:false});
  assert.deepEqual(intakeCapabilities({kind:'bug'},{pages:['tasks'],actions:['bug.create.linked']}),{canCreate:false,canRead:true});
 });
+
+test('linked Bug suggestions also require task-page access and requirement creation', () => {
+ const item={kind:'bug',iteration:{}};
+ assert.equal(intakeCapabilities(item,{pages:['chat'],actions:['bug.create','requirement.create']}).canCreate,false);
+ assert.equal(intakeCapabilities(item,{pages:['tasks'],actions:['bug.create']}).canCreate,false);
+ assert.equal(intakeCapabilities(item,{pages:['tasks'],actions:['bug.create','requirement.create']}).canCreate,true);
+});

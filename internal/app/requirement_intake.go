@@ -11,14 +11,15 @@ import (
 )
 
 type RequirementIntakeInput struct {
-	Title          string             `json:"title"`
-	Kind           string             `json:"kind"`
-	Description    string             `json:"description"`
-	Acceptance     []string           `json:"acceptance"`
-	AttachmentIDs  []string           `json:"attachment_ids"`
-	Reason         string             `json:"reason"`
-	BugDetails     *domain.BugDetails `json:"bug_details"`
-	MissingDetails []string           `json:"missing_details"`
+	IterationSource *RequirementIterationSourceInput `json:"iteration_source,omitempty"`
+	Title           string                           `json:"title"`
+	Kind            string                           `json:"kind"`
+	Description     string                           `json:"description"`
+	Acceptance      []string                         `json:"acceptance"`
+	AttachmentIDs   []string                         `json:"attachment_ids"`
+	Reason          string                           `json:"reason"`
+	BugDetails      *domain.BugDetails               `json:"bug_details"`
+	MissingDetails  []string                         `json:"missing_details"`
 }
 
 func validateIntakeDetails(kind string, details *domain.BugDetails, missing []string) error {
@@ -114,8 +115,13 @@ func (s *Service) RequirementIntakes(c context.Context, a domain.Actor, project 
 	if a.Kind != "human" {
 		return nil, domain.ErrForbidden
 	}
-	if err := s.RequirePages(c, a, project, "tasks", "chat"); err != nil {
+	p, err := s.Store.GetProject(c, project)
+	if err != nil {
 		return nil, err
+	}
+	canReadSource := CanAccessPage(a, p, "tasks")
+	if !canReadSource && !CanAccessPage(a, p, "chat") {
+		return nil, domain.ErrForbidden
 	}
 	items, err := s.Store.ListRequirementIntakes(c, project)
 	if err != nil {
@@ -131,6 +137,9 @@ func (s *Service) RequirementIntakes(c context.Context, a domain.Actor, project 
 			continue
 		} else if e != nil {
 			return nil, e
+		}
+		if !canReadSource {
+			item = item.WithoutIterationSnapshot()
 		}
 		out = append(out, item)
 	}
@@ -177,6 +186,23 @@ func (s *Service) ProposeRequirement(c context.Context, runID string, in Require
 	if err != nil {
 		return domain.RequirementIntake{}, err
 	}
+	var iteration *domain.RequirementIteration
+	if in.IterationSource != nil {
+		if err = s.RequirePages(c, a, r.ProjectID, "tasks"); err != nil {
+			return domain.RequirementIntake{}, err
+		}
+		if err = s.RequireAction(c, a, r.ProjectID, domain.ActionCreateRequirement); err != nil {
+			return domain.RequirementIntake{}, err
+		}
+		source, e := s.Store.GetTask(c, in.IterationSource.TaskID)
+		if e != nil {
+			return domain.RequirementIntake{}, e
+		}
+		if e = validateRequirementIterationSource(source, r.ProjectID, in.IterationSource.SourceVersion); e != nil {
+			return domain.RequirementIntake{}, e
+		}
+		iteration = requirementIterationSnapshot(source)
+	}
 	if err = validateIntakeDetails(in.Kind, in.BugDetails, in.MissingDetails); err != nil {
 		return domain.RequirementIntake{}, err
 	}
@@ -213,9 +239,9 @@ func (s *Service) ProposeRequirement(c context.Context, runID string, in Require
 	// One immutable suggestion per user turn. A repeated tool call or lost reply
 	// returns that suggestion; correcting it requires a new user turn.
 	id := "intake_" + Hash(runID)[:24]
-	v := domain.RequirementIntake{ID: id, ProjectID: r.ProjectID, ConversationID: questionConversation(r), OriginRunID: r.ID, OwnerID: r.OwnerID, Version: 1, Status: "suggested", Title: input.Title, Kind: input.Kind, Description: input.Description, Acceptance: input.Acceptance, Attachments: files, Reason: in.Reason, BugDetails: in.BugDetails, MissingDetails: in.MissingDetails, CreatedAt: domain.Now(), UpdatedAt: domain.Now()}
+	v := domain.RequirementIntake{Iteration: iteration, ID: id, ProjectID: r.ProjectID, ConversationID: questionConversation(r), OriginRunID: r.ID, OwnerID: r.OwnerID, Version: 1, Status: "suggested", Title: input.Title, Kind: input.Kind, Description: input.Description, Acceptance: input.Acceptance, Attachments: files, Reason: in.Reason, BugDetails: in.BugDetails, MissingDetails: in.MissingDetails, CreatedAt: domain.Now(), UpdatedAt: domain.Now()}
 	if old, e := s.Store.GetRequirementIntake(c, id); e == nil {
-		if old.Title != v.Title || old.Kind != v.Kind || old.Description != v.Description || fingerprint(old.Acceptance) != fingerprint(v.Acceptance) || fingerprint(old.Attachments) != fingerprint(v.Attachments) {
+		if old.Title != v.Title || old.Kind != v.Kind || old.Description != v.Description || fingerprint(old.Acceptance) != fingerprint(v.Acceptance) || fingerprint(old.Attachments) != fingerprint(v.Attachments) || fingerprint(old.Iteration) != fingerprint(v.Iteration) {
 			return old, fmt.Errorf("%w: 本轮已有创建建议，请复用该建议；修改内容请根据用户下一条消息重新整理", domain.ErrConflict)
 		}
 		return old, nil
@@ -255,7 +281,7 @@ func (s *Service) ResolveRequirementIntake(c context.Context, a domain.Actor, id
 	return s.resolveRequirementIntake(c, a, id, in, "")
 }
 
-func (s *Service) resolveRequirementIntake(c context.Context, a domain.Actor, id string, in ResolveRequirementIntakeInput, runID string) (domain.RequirementIntake, error) {
+func (s *Service) resolveRequirementIntake(c context.Context, a domain.Actor, id string, in ResolveRequirementIntakeInput, runID string) (out domain.RequirementIntake, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, err := s.Store.GetRequirementIntake(c, id)
@@ -275,9 +301,22 @@ func (s *Service) resolveRequirementIntake(c context.Context, a domain.Actor, id
 	if origin.ProjectID != v.ProjectID || !OwnsRun(a, origin) {
 		return v, domain.ErrForbidden
 	}
+	if v.Iteration != nil {
+		if err = s.RequirePages(c, a, v.ProjectID, "tasks"); err != nil {
+			if !errors.Is(err, domain.ErrForbidden) || in.Action == "create" {
+				return domain.RequirementIntake{}, err
+			}
+			defer func() { out = out.WithoutIterationSnapshot() }()
+		}
+	}
 	if in.Action == "create" {
 		if err = s.requireTaskCreation(c, a, v.ProjectID, v.Kind, ""); err != nil {
 			return v, err
+		}
+		if v.Iteration != nil {
+			if err = s.RequireAction(c, a, v.ProjectID, domain.ActionCreateRequirement); err != nil {
+				return v, err
+			}
 		}
 	}
 	if in.RequestID == "" {
@@ -329,16 +368,23 @@ func (s *Service) resolveRequirementIntake(c context.Context, a domain.Actor, id
 		if e != nil {
 			return v, e
 		}
-		// Agent-prepared Bugs are ready for development once creation is confirmed.
-		task = &domain.Task{ID: domain.ID("tsk_"), ProjectID: v.ProjectID, Title: v.Title, Kind: v.Kind, Description: v.Description, Acceptance: v.Acceptance, Attachments: v.Attachments, Priority: "next", Status: status, Revision: 1, Version: 1, CreatedAt: v.UpdatedAt, UpdatedAt: v.UpdatedAt}
+		if v.Iteration != nil {
+			source, e := s.Store.GetTask(c, v.Iteration.ParentTaskID)
+			if e != nil {
+				return v, e
+			}
+			if e = validateRequirementIterationSource(source, v.ProjectID, v.Iteration.Source.Version); e != nil {
+				return v, e
+			}
+			v.Iteration = requirementIterationSnapshot(source)
+			status = "clarify"
+		}
+		task = &domain.Task{Iteration: v.Iteration, ID: domain.ID("tsk_"), ProjectID: v.ProjectID, Title: v.Title, Kind: v.Kind, Description: v.Description, Acceptance: v.Acceptance, Attachments: v.Attachments, Priority: "next", Status: status, Revision: 1, Version: 1, CreatedAt: v.UpdatedAt, UpdatedAt: v.UpdatedAt}
 		creator := reviewActor(a, nil)
 		task.Creator = &creator
 		v.TaskID, v.Status = task.ID, "created"
 		// Private conversation IDs and unselected dialogue never enter project history.
 		ev = &domain.Event{ProjectID: v.ProjectID, TaskID: task.ID, Kind: "created", Actor: a.Name, Body: "从项目问答创建需求", At: v.UpdatedAt}
-		if err = s.addCreationProductMention(c, *task, ev); err != nil {
-			return v, err
-		}
 	}
 	var batches []domain.MilestoneBatch
 	if task != nil {
@@ -347,7 +393,15 @@ func (s *Service) resolveRequirementIntake(c context.Context, a domain.Actor, id
 			return v, e
 		}
 		if plan != nil {
+			if task.Iteration != nil {
+				data, _ := json.Marshal(map[string]string{"parent_task_id": task.Iteration.ParentTaskID, "root_task_id": task.Iteration.RootTaskID, "iteration_task_id": task.ID, "project_version_id": task.ProjectVersionID})
+				ev.Body, ev.Data = "从项目问答追加迭代："+task.Iteration.Source.Title, data
+				plan.event(task.Iteration.Source, "iteration_created", "追加迭代："+task.Title, json.RawMessage(data))
+			}
 			batches = append(batches, plan.batch())
+		}
+		if err = s.addCreationProductMention(c, *task, ev); err != nil {
+			return v, err
 		}
 	}
 	b, _ := json.Marshal(v)

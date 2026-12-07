@@ -104,3 +104,5 @@ SQLite 结构版本 10 引入独立的 `project_versions`，版本 11 增加 `cu
 ## 需求迭代上下文
 
 SQLite schema 12 新增 `requirement_iterations`，按项目、根需求和时间索引各轮关系。Task JSON 保存上一轮已验收快照和最初需求基线，快照剥离嵌套迭代字段，以固定深度保存；原评审、证据和历史通过父子关联读取。`CommitVersionPlan` 在同一事务校验起点状态及并发版本、写入新需求与关系索引、当前里程碑范围、历史事件和回执，失败整批回滚。原单保持已验收，不增加修订或恢复旧认领。行为见 [需求追加迭代](requirement-iterations.md)。
+
+问答追加迭代沿用私人 `requirement_intakes` 建议与确认流程，JSON 中可选 `iteration` 保存建议基线，不新增数据库结构。人类确认时复用完成条件和冻结快照逻辑，`CommitRequirementIntake` 同事务写入关系索引并校验来源版本；原需求事件与当前里程碑通过 `MilestoneBatch` 一并提交。问答工具参数不能指定用户、项目或其他私人会话；后台自动续答不能提出或确认创建建议。

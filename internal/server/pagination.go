@@ -185,6 +185,26 @@ func (s *Server) pagedList(w http.ResponseWriter, r *http.Request, resource stri
 			}
 		}
 	}
+	if resource == "intakes" {
+		p, e := s.App.Store.GetProject(r.Context(), project)
+		if e != nil {
+			fail(w, e)
+			return true
+		}
+		if !app.CanAccessPage(a, p, "tasks") {
+			for i, raw := range out.Items {
+				var v domain.RequirementIntake
+				if e = json.Unmarshal(raw, &v); e != nil {
+					fail(w, e)
+					return true
+				}
+				if out.Items[i], e = json.Marshal(v.WithoutIterationSnapshot()); e != nil {
+					fail(w, e)
+					return true
+				}
+			}
+		}
+	}
 	respond(w, out)
 	return true
 }

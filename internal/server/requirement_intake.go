@@ -29,7 +29,7 @@ func (s *Server) resolveRequirementIntake(w http.ResponseWriter, r *http.Request
 		fail(w, err)
 		return
 	}
-	if v.Status == "created" && v.Kind != "bug" {
+	if v.Status == "created" && (v.Kind != "bug" || v.Iteration != nil) {
 		if s.Agent != nil {
 			s.Agent.ReviewCreatedRequirement(v.TaskID)
 		} else {

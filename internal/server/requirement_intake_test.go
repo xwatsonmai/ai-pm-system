@@ -136,3 +136,101 @@ func TestIntakeHTTPDurabilityAndPrivacy(t *testing.T) {
 		t.Fatal("original conversation lost")
 	}
 }
+
+func TestIntakeHTTPIterationKeepsAssociationOnReviewFailureAndRestart(t *testing.T) {
+	for _, kind := range []string{"requirement", "bug"} {
+		t.Run(kind, func(t *testing.T) {
+			c := context.Background()
+			path := filepath.Join(t.TempDir(), "pm.db")
+			db, e := sqlite.Open(path)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer func() { db.Close() }()
+			s := &app.Service{Store: db}
+			p, _ := s.SaveProject(c, domain.Project{Name: "迭代项目"})
+			source, e := s.CreateTask(c, app.Human(), p.ID, app.TaskInput{Title: "已验收退款", Description: "保留历史审计", Acceptance: []string{"退款可追溯"}, RequestID: "source"})
+			if e != nil {
+				t.Fatal(e)
+			}
+			task := source.Task
+			for _, stage := range []string{"ready", "claim", "submit", "test_pass", "mark_deployed", "accept"} {
+				in := app.Action{Action: stage, RequestID: stage, Revision: task.Revision}
+				if stage == "submit" {
+					in.Submission = &domain.Submission{SHA: "original", Summary: "原能力交付", Tests: "通过"}
+				}
+				if stage == "test_pass" {
+					in.Version = task.Version
+					in.TestVerification = &domain.TestVerification{Revision: task.Revision, SHA: task.Submission.SHA, Environment: "fixture", Note: "测试通过"}
+				}
+				if stage == "mark_deployed" {
+					in.Deployment = &domain.Deployment{SHA: "original", Revision: task.Revision, Environment: "fixture", Body: "已上线"}
+				}
+				if stage == "accept" {
+					in.Review = &domain.Review{SHA: "original", Revision: task.Revision, Environment: "fixture", Checks: []string{"passed"}}
+				}
+				actor := app.Human()
+				if stage == "claim" {
+					actor = domain.Actor{ID: "fixture-developer", Kind: "developer", ProjectID: p.ID}
+				}
+				out, e := s.Act(c, actor, task.ID, in)
+				if e != nil {
+					t.Fatal(stage, e)
+				}
+				task = out.Task
+			}
+			r := domain.Run{ID: "question", ProjectID: p.ID, ConversationID: "conv", OwnerID: app.Human().ID, OwnerKind: "human", Kind: "question", Prompt: "希望改进退款", StartedAt: domain.Now()}
+			if e = db.PutRun(c, r); e != nil {
+				t.Fatal(e)
+			}
+			input := app.RequirementIntakeInput{IterationSource: &app.RequirementIterationSourceInput{TaskID: task.ID, SourceVersion: task.Version}, Title: "退款追加迭代", Kind: kind, Description: "增加退款上限的提示", Acceptance: []string{"上限提示明确"}, Reason: "继续改进已验收能力"}
+			if kind == "bug" {
+				input.BugDetails = &domain.BugDetails{Context: "订单退款页", Reproduction: "超过退款上限", Actual: "没有提示", Expected: "显示上限提示", Scope: "退款提示"}
+			}
+			proposal, e := s.ProposeRequirement(c, r.ID, input)
+			if e != nil {
+				t.Fatal(e)
+			}
+			handler := (&Server{App: s}).Handler()
+			resolve := func() domain.RequirementIntake {
+				t.Helper()
+				req := httptest.NewRequest("POST", "http://localhost/api/requirement-intakes/"+proposal.ID+"/resolve", strings.NewReader(`{"action":"create","request_id":"confirm"}`))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				var out domain.RequirementIntake
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+					t.Fatalf("%d %s", w.Code, w.Body.String())
+				}
+				return out
+			}
+			saved := resolve()
+			child, e := db.GetTask(c, saved.TaskID)
+			if e != nil || child.Status != "clarify" || child.Iteration == nil || child.Iteration.ParentTaskID != task.ID || child.ProjectVersionID != task.ProjectVersionID {
+				t.Fatal("iteration not independently saved", child, e)
+			}
+			review, e := s.RequirementReview(c, app.Human(), child.ID)
+			if e != nil || review.Status != "failed" || review.Source.Iteration == nil || review.Source.Description != child.Description {
+				t.Fatal("review failure lost context", review, e)
+			}
+			db.Close()
+			db, e = sqlite.Open(path)
+			if e != nil {
+				t.Fatal(e)
+			}
+			s = &app.Service{Store: db}
+			handler = (&Server{App: s}).Handler()
+			if again := resolve(); again.TaskID != child.ID {
+				t.Fatal("restart duplicated iteration")
+			}
+			history, e := s.RequirementIterations(c, app.Human(), task.ID, 0, 10)
+			if e != nil || history.Total != 1 || history.Items[0].ID != child.ID {
+				t.Fatal(history, e)
+			}
+			parent, e := db.GetTask(c, task.ID)
+			if e != nil || parent.Status != "done" || parent.Version != task.Version {
+				t.Fatal("source was modified", parent, e)
+			}
+		})
+	}
+}

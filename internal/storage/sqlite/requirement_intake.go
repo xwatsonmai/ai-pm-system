@@ -74,6 +74,11 @@ func (d *DB) CommitRequirementIntake(c context.Context, v domain.RequirementInta
 		if _, err = tx.ExecContext(c, "INSERT INTO tasks(id,project_id,version,claim_hash,payload) VALUES(?,?,?,?,?)", task.ID, task.ProjectID, task.Version, "", string(b)); err != nil {
 			return err
 		}
+		if task.Iteration != nil {
+			if err = insertRequirementIteration(c, tx, *task); err != nil {
+				return err
+			}
+		}
 	}
 	if ev != nil {
 		if err = insertEvent(c, tx, *ev); err != nil {
