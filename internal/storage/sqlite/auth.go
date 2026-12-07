@@ -56,3 +56,48 @@ func (d *DB) DeleteWebSession(ctx context.Context, hash string) error {
 	_, err := d.db.ExecContext(ctx, "DELETE FROM web_sessions WHERE hash=?", hash)
 	return err
 }
+
+// ListWebSessions returns live sessions for provider maintenance, never an API payload.
+func (d *DB) ListWebSessions(ctx context.Context) ([]domain.WebSession, error) {
+	rows, err := d.db.QueryContext(ctx, "SELECT payload FROM web_sessions WHERE expires_at>?", domain.Now())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.WebSession{}
+	for rows.Next() {
+		var raw string
+		if err = rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		s, e := decode[domain.WebSession](raw)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) CompareAndSwapWebSession(ctx context.Context, before, after domain.WebSession) error {
+	if before.Hash != after.Hash || before.Namespace != after.Namespace || before.User.ID != after.User.ID {
+		return domain.ErrConflict
+	}
+	old, err := json.Marshal(before)
+	if err != nil {
+		return err
+	}
+	next, err := json.Marshal(after)
+	if err != nil {
+		return err
+	}
+	result, err := d.db.ExecContext(ctx, "UPDATE web_sessions SET payload=?,expires_at=? WHERE hash=? AND payload=? AND expires_at>?", string(next), after.ExpiresAt, before.Hash, string(old), domain.Now())
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != 1 {
+		return domain.ErrConflict
+	}
+	return err
+}
